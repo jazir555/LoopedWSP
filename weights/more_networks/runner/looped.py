@@ -15,7 +15,7 @@ Readout "emit": the alphabet is a list of strings declared in network.json. At e
 string with the highest logit (ties: the lowest index); the empty string writes nothing. The response is the written
 strings in position order with nothing added between, before or after them, and it is returned unchanged.
 
-  python -I runner/looped.py <network_dir> <text_file> [--backend numpy|numpy32|torch32|torch64]
+  python -I runner/looped.py <network_dir> <text_file> [--backend numpy|numpy32|torch32|torch64] [--loops R]
 """
 import argparse
 import importlib.util
@@ -98,6 +98,31 @@ def tokens(net, tokenize, text):
     return T
 
 
+class Sparse:
+    """The nonzero entries of a matrix W. x @ Sparse(W) sums x[:, row] * value over each column, in chunks of rows."""
+    __array_ufunc__ = None  # makes `ndarray @ Sparse` call __rmatmul__
+
+    def __init__(self, W):
+        i = np.flatnonzero(W)               # in memory order, much faster than np.nonzero(W.T) on a huge matrix
+        r, c = np.divmod(i, W.shape[1])
+        o = np.argsort(c, kind="stable")
+        self.ncol, self.rows, self.vals = W.shape[1], r[o], W.ravel()[i[o]]
+        self.cols, self.starts = np.unique(c[o], return_index=True)
+
+    def __rmatmul__(self, x):
+        out = np.zeros((x.shape[0], self.ncol))
+        if len(self.vals):
+            step = _rows(len(self.vals))
+            for a in range(0, x.shape[0], step):
+                out[a:a + step, self.cols] = np.add.reduceat(x[a:a + step, self.rows] * self.vals, self.starts, axis=1)
+        return out
+
+
+def _shrink(W):
+    """Sparse(W) for a huge matrix that is almost all zeros (chess), where it is much faster; otherwise W."""
+    return Sparse(W) if W.size > 2 ** 24 and np.count_nonzero(W) < W.size / 1000 else W
+
+
 def _attend_np(q, k, v, causal, dk):
     """Exact softmax attention in chunks of query rows, in q's dtype. float64 scales q by 1/sqrt(dk) first, as
     torch64 does; float32 scales the scores, as the fused kernel's scale argument does."""
@@ -121,10 +146,13 @@ def forward_numpy(net, T, R, dt=np.float64):
     c = lambda a: np.asarray(a, dtype=dt)
     E = [c(e) for e in net["emb"]]
     Ls = [{k: (c(v) if isinstance(v, np.ndarray) else v) for k, v in L.items()} for L in net["layers"]]
+    if dt == np.float64:                   # numpy32 keeps the dense products of the GPU path
+        Ls = [{k: (_shrink(v) if getattr(v, "ndim", 0) == 2 else v) for k, v in L.items()} for L in Ls]
     h = E[0][T[:, 0]].copy()
     for f in range(1, T.shape[1]):
         h += E[f][T[:, f]]
     for _ in range(R):
+        h0 = h
         for L in Ls:
             if L["heads"]:
                 Q, K, V = h @ L["Wq"], h @ L["Wk"], h @ L["Wv"]
@@ -136,6 +164,8 @@ def forward_numpy(net, T, R, dt=np.float64):
                     q0, v0 = q0 + dk, v0 + dv
                 h = h + np.hstack(outs) @ L["Wo"]
             h = h + np.maximum(h @ L["W1"] + L["b1"], 0) @ L["W2"] + L["b2"]
+        if np.array_equal(h, h0):          # the block is a fixed function, so the remaining loops change nothing
+            break
     return (h @ c(net["W_out"]) + c(net["b_out"])).astype(np.float64)
 
 
@@ -160,6 +190,7 @@ def forward_torch(net, T, R, dtype_name):
     pad8 = lambda x: F.pad(x, (0, (-x.shape[-1]) % 8))
     with torch.no_grad():
         for _ in range(R):
+            h0 = h
             for L in Ls:
                 if L["heads"]:
                     Q, K, V = h @ L["Wq"], h @ L["Wk"], h @ L["Wv"]
@@ -188,6 +219,8 @@ def forward_torch(net, T, R, dtype_name):
                         q0, v0 = q0 + dk, v0 + dv
                     h = h + torch.cat(outs, dim=1) @ L["Wo"]
                 h = h + torch.relu(h @ L["W1"] + L["b1"]) @ L["W2"] + L["b2"]
+            if dtype_name == "torch64" and torch.equal(h, h0):          # as in forward_numpy
+                break
         return (h @ t(net["W_out"]) + t(net["b_out"])).double().cpu().numpy()
 
 
@@ -196,11 +229,12 @@ def emit(net, logits):
     return "".join(alphabet[i] for i in logits.argmax(axis=-1))
 
 
-def run(net, tokenize, text, backend="numpy"):
-    """text -> (response, info). Refuses a prompt whose counted FLOPs exceed the cap."""
+def run(net, tokenize, text, backend="numpy", R=None):
+    """text -> (response, info). R replaces the loop count of the config's rule. Refuses a prompt whose counted FLOPs
+    exceed the cap."""
     T = tokens(net, tokenize, text)
     n = len(T)
-    R = loops(net["cfg"]["loops"], n)
+    R = loops(net["cfg"]["loops"], n) if R is None else R
     fl = FL.count(net["cfg"], n, R)
     info = {"n_chars": len(text), "n_tokens": n, "R": R, "flops": fl, "backend": backend}
     if fl > FL.CAP:
@@ -217,10 +251,13 @@ def main():
     ap.add_argument("net_dir")
     ap.add_argument("text_file")
     ap.add_argument("--backend", default="numpy", choices=BACKENDS)
+    ap.add_argument("--loops", type=int, help="number of loops, in place of the rule in network.json")
     a = ap.parse_args()
+    if a.loops is not None and a.loops < 1:
+        ap.error("--loops must be at least 1")
     net = load(a.net_dir)
     text = open(a.text_file, encoding="utf-8", newline="").read()
-    resp, info = run(net, load_tokenizer(a.net_dir), text, a.backend)
+    resp, info = run(net, load_tokenizer(a.net_dir), text, a.backend, a.loops)
     print(json.dumps(info), file=sys.stderr)
     sys.stdout.write(resp)
 

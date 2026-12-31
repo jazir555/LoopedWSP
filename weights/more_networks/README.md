@@ -35,7 +35,8 @@ bishops, rooks and queens can reach. None of these numbers was fitted to games.
 - **Answer:** the move, such as `g1f3`.
 - **Size:** 461 to 471 million weights, of which 158,639 to 160,878 are nonzero. Most of the size is a table of 65,536
   searched positions kept inside the network.
-- **Loops:** `network.json` sets 100,000 loops a move. The results below used more: set `loops.const`.
+- **Loops:** `network.json` sets 100,000 loops a move. The results below used more. The runner's `--loops`
+  option sets another number.
 
 | Folder | Loops a move | Elo (95% interval) | Time a move, C program, one CPU core |
 |---|---|---|---|
@@ -77,9 +78,12 @@ python3 runner/looped.py graphwalks graphwalks/example_input.txt
 python3 runner/looped.py sudoku_extreme sudoku_extreme/example_input.txt
 python3 runner/looped.py sudoku_loop_limit sudoku_loop_limit/example_input.txt
 python3 runner/looped.py maze_size_1k maze_size_1k/example_input.txt
-python3 runner/looped.py chess_v16 chess_v16/example_input.txt
+python3 runner/looped.py chess_v16 chess_v16/example_input.txt --loops 30
 ```
 
 The runner prints the answer. It needs Python 3 and numpy. GraphWalks is scored on the set of nodes in the answer, and its
 transformer writes each node once per 4-character piece of its ID, so every node appears four times. The CLRS-Text and PlanBench examples take seconds on a
 laptop. Sudoku and the mazes run thousands of loops and take minutes; on a GPU, add `--backend torch64`.
+
+`clrs_mst_prim` and `maze_size_1k` need float64: with `--backend numpy32` both give a wrong answer on their example
+input. Use `numpy` or `torch64` for them.

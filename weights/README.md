@@ -44,6 +44,6 @@ python run.py parity 0110101
 python run.py chains "x3 = 7; x5 = x3 + 4; x9 = x5 - 2; ? x9"
 ```
 
-Each command prints the answer and checks it. `--random n` (maze, graph, parity, chains) makes a random input of
+Each command prints the answer, and all but `web_of_lies` and `shuffled_objects` also check it. `--random n` (maze, graph, parity, chains) makes a random input of
 size n and runs it. A maze file has one row per line, with `#` for walls, spaces for open cells, and `S` and `G`.
-On a laptop, a 30×30 maze takes about 30 seconds and 10 Hanoi disks about a second.
+On a laptop, a 30×30 maze takes a few seconds and 10 Hanoi disks about a second.

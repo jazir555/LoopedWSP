@@ -45,12 +45,16 @@ logits = h W_out + b_out                   every position
 response = "".join(alphabet[argmax logits[i]] for i = 0 … n−1)     ties: lowest index
 ```
 
+Except on `torch32`, the loop ends early once a pass leaves the whole state unchanged. The block is a fixed function,
+so the remaining passes would change nothing and the answer is the one R passes give.
+
 The response is returned unchanged: nothing is added before, between or after the written strings.
 
 ## Backends
 
 - `numpy`: float64, exact softmax (the maximum is subtracted), attention in chunks of query rows sized so that long
-  prompts fit in memory.
+  prompts fit in memory. A weight matrix with more than 2^24 entries, under 0.1% of them nonzero (the chess networks),
+  is multiplied through its nonzero entries only.
 - `numpy32`: the same in float32 throughout. It follows the GPU path (`torch32`) as closely as numpy can, so float32
   problems show up on a machine without a GPU. The fused kernel sums in its own order, so the last bits can still
   differ.
@@ -61,8 +65,9 @@ The response is returned unchanged: nothing is added before, between or after th
 ## Compute
 
 `flops.py` counts dense operations from the shapes, n and R (a multiply-add counts 2; see its docstring). The runner
-refuses a prompt whose count exceeds `CAP` (5e15 FLOPs per prompt).
+refuses a prompt whose count exceeds `CAP` (5e15 FLOPs per prompt). `--loops R` runs R loops in place of the rule in
+`network.json`.
 
 ```
-python -I runner/looped.py <network_dir> <text_file> [--backend numpy|numpy32|torch32|torch64]
+python -I runner/looped.py <network_dir> <text_file> [--backend numpy|numpy32|torch32|torch64] [--loops R]
 ```

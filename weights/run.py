@@ -140,8 +140,13 @@ def forward(net, toks, p0, R, caches=None):
         h += net["emb"][f][T[:, f]]
     causal = net["cfg"]["mask"] == "causal"
     for t in range(R):
+        h0 = h
         for l, L in enumerate(net["layers"]):
             h = layer(L, h, caches[t][l] if caches else None, causal)
+        # The block is a fixed function, so once a loop changes nothing the rest change nothing either. With caches
+        # every loop must still run: later tokens read the keys and values of each one.
+        if not caches and np.array_equal(h, h0):
+            break
     rows = h if net["cfg"]["readout"] == "all" else h[-1:]
     return rows @ net["W_out"] + net["b_out"]
 
@@ -187,6 +192,8 @@ def generate(net, toks):
 def prompt(name, io, arg):
     if name in ("hanoi", "checker"):
         n, ix = int(arg), {s: i for i, s in enumerate(io["vocab"]) if s}
+        if f"N={n}" not in ix:
+            raise ValueError(f"{name} takes a size from 1 to {sum(w.startswith('N=') for w in ix)}, got {n}")
         if name == "hanoi":
             words = [f"INIT({d},0)" for d in range(n, 0, -1)] + [f"GOAL({d},2)" for d in range(n, 0, -1)]
         else:
@@ -194,21 +201,44 @@ def prompt(name, io, arg):
             words = [f"INIT({x},{s})" for x, s in enumerate(init)] + [f"GOAL({x},{s})" for x, s in enumerate(goal)]
         return [[ix[w]] for w in [f"N={n}"] + words + ["SEP"]]
     if name == "maze":  # rows of "# SG" (or one line of side*side); one token (row, column, character) per cell
+        arg = arg.rstrip("\n")
         n = math.isqrt(len(arg)) if "\n" not in arg else len(arg.split("\n"))
         rows = arg.split("\n") if "\n" in arg else [arg[i:i + n] for i in range(0, n * n, n)]
+        if "\n" not in arg and n * n != len(arg):
+            raise ValueError(f"a maze on one line needs side x side characters, got {len(arg)}")
+        if max(map(len, rows)) != n:                       # a few rows may be shorter: editors trim trailing spaces
+            raise ValueError(f"a maze must be square: got {n} rows, the longest with {max(map(len, rows))} characters")
         return [[r, c, io["charset"].index(ch)] for r, row in enumerate(rows) for c, ch in enumerate(row.ljust(n))]
     if name == "parity":  # BOS, then one token per bit
+        if set(arg.strip()) - {"0", "1"}:
+            raise ValueError("parity takes a string of 0s and 1s")
         return [[io["bos"]]] + [[int(b)] for b in arg.strip()]
     if name == "chains":  # "x5 = x3 + 4" -> (5, 3, 4); "x5 = x3 - 4" -> (5, 3, 104); "x3 = 7" -> (3, LIT, 7); "? x9"
         *st, q = [w.split() for w in arg.replace("\n", ";").split(";") if w.strip()]
-        v = lambda w: int(w[1:])
-        return ([[v(w[0]), io["lit"], int(w[2])] if len(w) == 3 else [v(w[0]), v(w[2]), 100 * (w[3] == "-") + int(w[4])]
-                 for w in st] + [[io["query"], v(q[1]), 0]])
+        toks, uses = [], []
+        for w in st:
+            m = re.fullmatch(r"x(\d+) = (?:x(\d+) ([+-]) )?(\d+)", " ".join(w))
+            if not m or int(m[1]) >= io["lit"] or int(m[2] or 0) >= io["lit"] or int(m[4]) > 99:
+                raise ValueError(f"cannot read '{' '.join(w)}': write 'x5 = 7' or 'x5 = x3 + 4', with variables x0 to "
+                                 f"x{io['lit'] - 1} and numbers 0 to 99")
+            if m[2]:
+                uses.append(int(m[2]))
+            toks.append([int(m[1]), int(m[2]) if m[2] else io["lit"], 100 * (m[3] == "-") + int(m[4])])
+        m = re.fullmatch(r"\? x(\d+)", " ".join(q))
+        if not m:
+            raise ValueError("the last statement must be a question such as '? x9'")
+        defined = [t[0] for t in toks]
+        for x in uses + [int(m[1])]:
+            if defined.count(x) != 1:
+                raise ValueError(f"x{x} must be assigned exactly once")
+        return toks + [[io["query"], int(m[1]), 0]]
     if name == "graph":  # "u>v" an edge, "v" a node, in token order; nodes never listed get a token first; "? A B"
         body, q = arg.split("?")
         k, words, (a, b) = io["kind"], body.split(), map(int, q.split())
         listed = {int(w) for w in words if ">" not in w}
         ids = sorted({int(x) for w in words for x in w.split(">")} | {a, b})
+        if ids[0] < 0 or ids[-1] >= io["unreachable"]:      # a negative id would index the tables from the end
+            raise ValueError(f"graph nodes must be numbers from 0 to {io['unreachable'] - 1}")
         toks = [[k["node"], i, i] for i in ids if i not in listed]
         toks += [[k["edge"]] + [int(x) for x in w.split(">")] if ">" in w else [k["node"], int(w), int(w)] for w in words]
         return toks + [[k["query"], a, b]]
@@ -282,6 +312,25 @@ def truth(name, toks, io):
     return str(dist[b]) if b in dist else "unreachable"
 
 
+def truth_text(name, text):
+    """Independent answer for the two BIG-Bench Hard tasks Python can check, or None if the text is not in their form."""
+    if name == "boolean_expressions":
+        expr = re.fullmatch(r"\s*((?:True|False|and|or|not|[()]|\s)+?)\s+is\s*", text)
+        try:
+            return str(eval(expr[1], {"__builtins__": {}})) if expr else None     # only the words matched above
+        except (SyntaxError, TypeError, NameError):
+            return None
+    if name == "dyck_languages":
+        close, stack = {"(": ")", "[": "]", "{": "}", "<": ">"}, []
+        for ch in text.split("Input:")[-1].split():
+            if ch in close:
+                stack.append(close[ch])
+            elif not stack or stack.pop() != ch:
+                return None
+        return " ".join(reversed(stack))
+    return None
+
+
 def maze_check(q, out, n):
     """q, out: grids as n*n characters. (valid: the 'o' cells plus S and G form one simple S -> G path over open cells;
     shortest; equal to the shortest path that is smallest in move order D < L < R < U, the dataset's tie-break)."""
@@ -307,11 +356,16 @@ def maze_check(q, out, n):
                 seen.add(x)
                 queue.append(x)
     valid = valid and seen == marked
-    return valid, valid and len(marked) - 1 == dist.get(s), "".join(best) == out
+    return valid, valid and len(marked) - 1 == dist.get(s), s in dist and "".join(best) == out
 
 
 def random_input(name, n):
     """parity: n random bits; chains: a chain of n hops (values kept in 0..99), shuffled; graph: n nodes, ~1.5 n edges."""
+    sizes = {"maze": (5, 128), "graph": (2, 64), "parity": (1, 4095), "chains": (0, 63)}
+    if name not in sizes:
+        raise ValueError(f"--random works for {', '.join(sizes)}, not {name}")
+    if not sizes[name][0] <= n <= sizes[name][1]:
+        raise ValueError(f"--random {name} takes a size from {sizes[name][0]} to {sizes[name][1]}, got {n}")
     rng = random.Random()
     if name == "maze":  # a random spanning tree over the odd cells, n extra openings, S and G on two open cells
         g, queue = [["#"] * n for _ in range(n)], [(1, 1)]
@@ -380,6 +434,10 @@ def main():
         how = {"parity": "counting the ones", "chains": "following the links", "graph": "BFS"}[name]
         t = truth(name, toks, io)
         print(f"check: {how} gives {t}; answer correct: {ans == t}")
+    t = truth_text(name, arg)
+    if t is not None:
+        how = {"boolean_expressions": "evaluating the expression", "dyck_languages": "matching the brackets"}[name]
+        print(f"check: {how} gives {t}; answer correct: {ans.strip() == t}")
 
 
 if __name__ == "__main__":
